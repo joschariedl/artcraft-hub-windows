@@ -348,6 +348,7 @@ struct HubApp {
     hypr_active: bool,
     scroll_to_top: bool,
     last_title: String,
+    detail_row_height: f32,
 }
 
 impl HubApp {
@@ -395,6 +396,7 @@ impl HubApp {
             hypr_rx,
             scroll_to_top: false,
             last_title: String::new(),
+            detail_row_height: 0.0,
         }
     }
 
@@ -1019,7 +1021,7 @@ impl HubApp {
                             if row.interact(Sense::click()).clicked() {
                                 clicked = Some(status.id.clone());
                             }
-                            ui.add_space(6.0);
+                            card_gap(ui);
                         }
                         if shown == 0 {
                             ui.add_space(16.0);
@@ -1129,7 +1131,7 @@ impl HubApp {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(58, 30, 34))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(14, 12))
+                            .inner_margin(Margin::same(14))
                             .stroke(Stroke::new(1.0, bad().linear_multiply(0.6)))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
@@ -1145,7 +1147,7 @@ impl HubApp {
                                     }
                                 });
                             });
-                        ui.add_space(10.0);
+                        card_gap(ui);
                     }
 
                     let Some(status) = self
@@ -1193,46 +1195,67 @@ impl HubApp {
                         });
                     });
 
-                    ui.add_space(14.0);
+                    card_gap(ui);
                     self.action_row(ui, &status, &ctx);
-                    ui.add_space(14.0);
+                    card_gap(ui);
 
-                    self.info_card(ui, &status);
-                    ui.add_space(12.0);
-                    self.security_card(ui, &status);
-                    ui.add_space(12.0);
-
-                    egui::Frame::new()
-                        .fill(card())
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(14, 12))
-                        .stroke(Stroke::new(1.0, border()))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Release notes").strong().color(text()));
-                            ui.add_space(4.0);
-                            let notes = status
-                                .plan
-                                .as_ref()
-                                .map(|p| p.notes.trim())
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or("No release notes available.");
-                            egui::ScrollArea::vertical()
-                                .id_salt("notes")
-                                .max_height(220.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(truncate(notes, 6000))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(muted()),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
+                    // Info and Security share a row of equal-height boxes when
+                    // there is room; Release notes stay full-width below them.
+                    if ui.available_width() >= 640.0 {
+                        let target = self.detail_row_height;
+                        let mut info_height = 0.0;
+                        let mut security_height = 0.0;
+                        card_columns(ui, 2, |cols| {
+                            info_height = self.info_card(&mut cols[0], &status, target);
+                            security_height = self.security_card(&mut cols[1], &status, target);
                         });
+                        let wanted = info_height.max(security_height);
+                        if (wanted - self.detail_row_height).abs() > 0.5 {
+                            self.detail_row_height = wanted;
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        self.info_card(ui, &status, 0.0);
+                        card_gap(ui);
+                        self.security_card(ui, &status, 0.0);
+                    }
+                    card_gap(ui);
+                    self.release_notes_card(ui, &status);
                 });
+            });
+    }
+
+    fn release_notes_card(&self, ui: &mut egui::Ui, status: &AppStatus) {
+        egui::Frame::new()
+            .fill(card())
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(14))
+            .stroke(Stroke::new(1.0, border()))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Release notes").strong().color(text()));
+                ui.add_space(4.0);
+                let notes = status
+                    .plan
+                    .as_ref()
+                    .map(|p| p.notes.trim())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("No release notes available.");
+                egui::ScrollArea::vertical()
+                    .id_salt("notes")
+                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate(notes, 6000))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(muted()),
+                            )
+                            .wrap(),
+                        );
+                    });
             });
     }
 
@@ -1411,17 +1434,25 @@ impl HubApp {
         }
     }
 
-    fn info_card(&self, ui: &mut egui::Ui, status: &AppStatus) {
+    /// Renders the app's facts card. Returns the natural content height so the
+    /// caller can match it with the Security card; `min_inner_height` pads the
+    /// frame to that shared height.
+    fn info_card(&self, ui: &mut egui::Ui, status: &AppStatus, min_inner_height: f32) -> f32 {
         let plan = status.plan.as_ref();
         egui::Frame::new()
             .fill(card())
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(14, 12))
+            .inner_margin(Margin::same(14))
             .stroke(Stroke::new(1.0, border()))
             .show(ui, |ui| {
+                let top = ui.cursor().min.y;
+                ui.set_min_width(ui.available_width());
+                if min_inner_height > 0.0 {
+                    ui.set_min_height(min_inner_height);
+                }
                 egui::Grid::new("info")
                     .num_columns(2)
-                    .spacing([24.0, 7.0])
+                    .spacing([18.0, 7.0])
                     .show(ui, |ui| {
                         row(ui, "Installed", status.installed_version.as_deref().unwrap_or("–"), text());
                         row(
@@ -1491,16 +1522,23 @@ impl HubApp {
                         });
                         ui.end_row();
                     });
-            });
+                ui.cursor().min.y - top
+            })
+            .inner
     }
 
-    fn security_card(&mut self, ui: &mut egui::Ui, status: &AppStatus) {
+    fn security_card(&mut self, ui: &mut egui::Ui, status: &AppStatus, min_inner_height: f32) -> f32 {
         egui::Frame::new()
             .fill(card())
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(14, 12))
+            .inner_margin(Margin::same(14))
             .stroke(Stroke::new(1.0, border()))
             .show(ui, |ui| {
+                let top = ui.cursor().min.y;
+                ui.set_min_width(ui.available_width());
+                if min_inner_height > 0.0 {
+                    ui.set_min_height(min_inner_height);
+                }
                 ui.label(RichText::new("Security check").strong().color(text()));
                 ui.add_space(2.0);
                 check_line(
@@ -1559,7 +1597,9 @@ impl HubApp {
                         }
                     });
                 }
-            });
+                ui.cursor().min.y - top
+            })
+            .inner
     }
 
     fn settings_view(&mut self, ui: &mut egui::Ui) {
@@ -1576,15 +1616,34 @@ impl HubApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    // Left column: VirusTotal + GitHub
-                    cols[0].vertical(|ui| {
+                let columns = masonry_columns(ui.available_width(), 300.0, 4);
+                // Three columns balance best when the small GitHub card sits
+                // below the small VirusTotal card.
+                let order: Vec<(SettingsCard, f32)> = if columns == 3 {
+                    vec![
+                        (SettingsCard::VirusTotal, 130.0),
+                        (SettingsCard::Behaviour, 250.0),
+                        (SettingsCard::Advanced, 270.0),
+                        (SettingsCard::GitHub, 120.0),
+                    ]
+                } else {
+                    vec![
+                        (SettingsCard::VirusTotal, 130.0),
+                        (SettingsCard::GitHub, 120.0),
+                        (SettingsCard::Behaviour, 250.0),
+                        (SettingsCard::Advanced, 270.0),
+                    ]
+                };
+                let buckets = masonry_assign(&order, columns);
+                masonry_grid(ui, &buckets, |ui, tile| match tile {
+                    SettingsCard::VirusTotal => {
                         egui::Frame::new()
                             .fill(card())
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .inner_margin(Margin::same(12))
                             .stroke(Stroke::new(1.0, border()))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.label(RichText::new("VirusTotal").strong().color(text()));
                                 ui.label(
                                     RichText::new(
@@ -1595,24 +1654,27 @@ impl HubApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
+                                    let edit_width = (ui.available_width() - 96.0).max(140.0);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.settings.vt_key)
                                             .password(true)
                                             .hint_text("VirusTotal API key")
-                                            .desired_width(260.0),
+                                            .desired_width(edit_width),
                                     );
                                     if ui.button("Create key").clicked() {
                                         open_url("https://www.virustotal.com/gui/my-apikey");
                                     }
                                 });
                             });
-                        ui.add_space(8.0);
+                    }
+                    SettingsCard::GitHub => {
                         egui::Frame::new()
                             .fill(card())
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .inner_margin(Margin::same(12))
                             .stroke(Stroke::new(1.0, border()))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.label(RichText::new("GitHub").strong().color(text()));
                                 ui.label(
                                     RichText::new(
@@ -1622,23 +1684,23 @@ impl HubApp {
                                     .color(muted()),
                                 );
                                 ui.add_space(4.0);
+                                let width = ui.available_width();
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.settings.github_token)
                                         .password(true)
                                         .hint_text("GitHub token (optional)")
-                                        .desired_width(300.0),
+                                        .desired_width(width),
                                 );
                             });
-                    });
-
-                    // Right column: Behaviour + Advanced
-                    cols[1].vertical(|ui| {
+                    }
+                    SettingsCard::Behaviour => {
                         egui::Frame::new()
                             .fill(card())
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .inner_margin(Margin::same(12))
                             .stroke(Stroke::new(1.0, border()))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.label(RichText::new("Behaviour").strong().color(text()));
                                 ui.checkbox(&mut self.settings.require_sums, "Require SHA256SUMS.txt");
                                 ui.checkbox(&mut self.settings.install_1024, "Install 1024 px icon");
@@ -1660,13 +1722,15 @@ impl HubApp {
                                     ui.add(egui::DragValue::new(&mut self.settings.network_retries).range(1..=6));
                                 });
                             });
-                        ui.add_space(8.0);
+                    }
+                    SettingsCard::Advanced => {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(46, 35, 20))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .inner_margin(Margin::same(12))
                             .stroke(Stroke::new(1.0, warn().linear_multiply(0.5)))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.label(RichText::new("Advanced").strong().color(warn()));
                                 ui.checkbox(&mut self.settings.allow_unknown, "Allow unclear VirusTotal results");
                                 ui.label(RichText::new("Not recommended.").small().color(muted()));
@@ -1675,13 +1739,14 @@ impl HubApp {
                                 ui.checkbox(&mut self.settings.require_attestations, "Require attestations");
                                 ui.checkbox(&mut self.settings.require_signed_manifest, "Require signed manifest");
                                 ui.checkbox(&mut self.settings.require_gpg_signature, "Require GPG signature");
-                                ui.add(egui::TextEdit::singleline(&mut self.settings.gpg_keyring).hint_text("GPG keyring path (empty = default)").desired_width(260.0));
-                                ui.add(egui::TextEdit::singleline(&mut self.settings.gpg_trusted_fingerprints).hint_text("Trusted GPG fingerprints").desired_width(260.0));
+                                let width = ui.available_width();
+                                ui.add(egui::TextEdit::singleline(&mut self.settings.gpg_keyring).hint_text("GPG keyring path (empty = default)").desired_width(width));
+                                ui.add(egui::TextEdit::singleline(&mut self.settings.gpg_trusted_fingerprints).hint_text("Trusted GPG fingerprints").desired_width(width));
                             });
-                    });
+                    }
                 });
 
-                ui.add_space(10.0);
+                card_gap(ui);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -2193,6 +2258,93 @@ fn row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     ui.end_row();
 }
 
+/// Gap between cards, both horizontally and vertically.
+const CARD_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy)]
+enum SettingsCard {
+    VirusTotal,
+    GitHub,
+    Behaviour,
+    Advanced,
+}
+
+/// Picks how many equal-width masonry columns fit in `available_width`.
+fn masonry_columns(available_width: f32, min_column_width: f32, max_columns: usize) -> usize {
+    let columns =
+        ((available_width + CARD_GAP) / (min_column_width + CARD_GAP)).floor() as usize;
+    columns.clamp(1, max_columns.max(1))
+}
+
+/// Adds exactly the remaining space needed to reach `CARD_GAP` after a widget
+/// (egui has already inserted `item_spacing.y` after the previous widget).
+fn card_gap(ui: &mut egui::Ui) {
+    let extra = (CARD_GAP - ui.spacing().item_spacing.y).max(0.0);
+    if extra > 0.0 {
+        ui.add_space(extra);
+    }
+}
+
+/// Like `ui.columns`, but with `CARD_GAP` between columns and normal inner
+/// item spacing inside each column (so card contents stay compact).
+fn card_columns(
+    ui: &mut egui::Ui,
+    columns: usize,
+    add_contents: impl FnOnce(&mut [egui::Ui]),
+) {
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.x = CARD_GAP;
+    ui.columns(columns, |cols| {
+        for col in cols.iter_mut() {
+            col.spacing_mut().item_spacing.x = spacing.x;
+        }
+        add_contents(cols);
+    });
+    ui.spacing_mut().item_spacing = spacing;
+}
+
+/// Packs cards into columns, always adding the next card to the currently
+/// shortest column (`weight` is an estimated card height; the exact text
+/// wrapping may differ slightly, which only shifts the balance a little).
+fn masonry_assign<T: Copy>(order: &[(T, f32)], columns: usize) -> Vec<Vec<T>> {
+    let columns = columns.max(1);
+    let mut heights = vec![0.0f32; columns];
+    let mut buckets: Vec<Vec<T>> = (0..columns).map(|_| Vec::new()).collect();
+    for &(card, weight) in order {
+        let column = heights
+            .iter()
+            .enumerate()
+            .min_by(|(i, a), (j, b)| a.total_cmp(b).then_with(|| i.cmp(j)))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        heights[column] += weight + CARD_GAP;
+        buckets[column].push(card);
+    }
+    buckets
+}
+
+/// Renders equal-width columns whose cards keep their natural heights, like a
+/// masonry grid. Cards should stretch to the column width themselves.
+fn masonry_grid<T: Copy>(
+    ui: &mut egui::Ui,
+    buckets: &[Vec<T>],
+    mut add_card: impl FnMut(&mut egui::Ui, T),
+) {
+    let columns = buckets.len().max(1);
+    card_columns(ui, columns, |cols| {
+        for (col, cards) in cols.iter_mut().zip(buckets.iter()) {
+            col.vertical(|ui| {
+                for (index, &card) in cards.iter().enumerate() {
+                    if index > 0 {
+                        card_gap(ui);
+                    }
+                    add_card(ui, card);
+                }
+            });
+        }
+    });
+}
+
 /// Pill-style header tab. Returns true when clicked.
 fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(88.0, 32.0), Sense::click());
@@ -2537,5 +2689,23 @@ mod tests {
     fn formats_download_sizes() {
         assert_eq!(format_size(512 * 1024), "512 KB");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn masonry_column_counts_follow_width() {
+        assert_eq!(masonry_columns(500.0, 320.0, 3), 1);
+        assert_eq!(masonry_columns(700.0, 320.0, 3), 2);
+        assert_eq!(masonry_columns(1000.0, 320.0, 3), 3);
+        assert_eq!(masonry_columns(1500.0, 300.0, 4), 4);
+    }
+
+    #[test]
+    fn masonry_packs_shortest_column_first() {
+        let buckets = masonry_assign(
+            &[('a', 130.0), ('b', 120.0), ('c', 250.0), ('d', 270.0)],
+            2,
+        );
+        assert_eq!(buckets[0], vec!['a', 'd']);
+        assert_eq!(buckets[1], vec!['b', 'c']);
     }
 }

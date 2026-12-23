@@ -83,12 +83,31 @@ Native GUI. eframe 0.37 + egui 0.37, glow backend, Windows + Linux.
     scrollable detail view, download size/published date/pre-release channel, link to the release
     page, release-notes wrapping, live theme reload (`apply_visuals`) after settings save,
     window title shows pending updates.
+  - Window title includes pending updates; the Log window has Copy/Clear and a line count; the
+    selected app/filter are restored on launch.
+  - Responsive layout: app details put Info and Security in an equal-height two-column row when
+    `available_width() >= 640` (otherwise stacked). `detail_row_height` pads the shorter card via
+    `ui.set_min_height`; each card returns its natural content height (cursor delta) so the next
+    frame matches both boxes. Release notes always render full width below the row.
+  - Settings masonry grid (`masonry_columns`, `masonry_assign`, `masonry_grid`): equal-width
+    columns clamped to 1–4 by width; `masonry_assign` greedily picks the shortest column from
+    estimated heights (3-column order puts VirusTotal+GitHub together, Behaviour and Advanced in
+    their own columns; 2 columns balance VirusTotal+Advanced vs GitHub+Behaviour). Cards call
+    `ui.set_min_width(ui.available_width())` so every card fills its column; text edits size to
+    the column width.
+  - Symmetric spacing: `CARD_GAP = 12.0` is used between every pair of boxes horizontally and
+    vertically. `card_columns` temporarily sets `item_spacing.x = CARD_GAP` for `ui.columns` and
+    restores 8 px inner spacing inside columns; `card_gap` tops up after egui's auto 8 px vertical
+    spacing so each gap totals 12 px (detail row → notes, masonry cards, sidebar rows, before the
+    Save buttons). Card inner margins are symmetric: `Margin::same(14)` for detail cards and
+    `Margin::same(12)` for settings cards.
   - `window.rs` – `Geometry`/`Rect` load+save+sanitize (`window.json`), `WindowState`, plus the
     Linux/Hyprland helper (`hyprland` module, cfg linux only): waits for the window, floats it
     (`hl.dsp.window.float` with legacy `togglefloating` fallback), restores rect/maximize via
     `hyprctl`, then polls `hyprctl clients -j` every 750 ms and reports changes; `snapshot()` on
     exit. On Windows `hyprland_active()/spawn_monitor()/snapshot()` are no-ops.
-  - Tests: 4 in the hub binary (`format_date`, `format_size`, geometry sanitize/parse).
+  - Tests: 6 in the hub binary (`format_date`, `format_size`, masonry column count/packing, and the
+    two `window.rs` geometry sanitize/parse tests).
 - Embedded icons via `include_bytes!`.
 - `--version`/`--help` handled in main().
 
@@ -121,7 +140,7 @@ Native GUI. eframe 0.37 + egui 0.37, glow backend, Windows + Linux.
 - All user-facing text in English.
 - Error messages via `thiserror` in `error.rs`, all English.
 - Rust edition 2021, rust-version 1.85. Clippy clean (0 warnings).
-- Tests: 44 in artcraft-core + 4 in artcraft-hub. Run `cargo test --workspace`.
+- Tests: 44 in artcraft-core + 6 in artcraft-hub. Run `cargo test --workspace`.
 
 ## Build & CI
 
@@ -158,5 +177,7 @@ v0.1.9 remembered window geometry + UI polish.
 - Releases are source-only (GitHub's auto-generated source archives); build with
   `cargo build --workspace --release`.
 - v0.1.9: remembered main + Log window geometry (`window.rs`, `window.json`), filter counts,
-  status badge, richer app details, scrollable detail pane, Log Copy/Clear, live theme reload,
-  extra shortcuts (Ctrl+L, Ctrl+,), release/date/size formatting, 4 hub tests.
+  status badge, richer app details, equal-height Info/Security boxes with full-width release
+  notes, symmetric 12 px gaps and symmetric card padding, 1–4 column masonry settings grid, Log
+  Copy/Clear, live theme reload, extra shortcuts (Ctrl+L, Ctrl+,), release/date/size formatting,
+  6 hub tests (50 total).
