@@ -66,6 +66,11 @@ impl Paths {
         self.state_dir.join("virustotal-cache.json")
     }
 
+    /// Remembered window positions/sizes and the last UI selection.
+    pub fn window_file(&self) -> PathBuf {
+        self.state_dir.join("window.json")
+    }
+
     pub fn lock_file(&self) -> PathBuf {
         self.state_dir.join("operation.lock")
     }

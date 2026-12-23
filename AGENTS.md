@@ -41,16 +41,18 @@ artcraft-hub-windows/
 Shared library. No UI dependencies. Used by both GUI and CLI.
 
 Key modules:
-- `catalog.rs` – `AppDef`, `SUITE: [AppDef; 15]`, `by_id()`, `release_arch()`, `icon_paths()`.
-  - 15 apps in website order. pdfcraft has stem `printcraft`.
+- `catalog.rs` – `AppDef`, `SUITE: [AppDef; 16]`, `by_id()`, `release_arch()`, `icon_paths()`.
+  - 16 apps in website order (incl. AniCraft, TextureCraft, MaterialCraft). pdfcraft has stem `printcraft`.
 - `config.rs` – `Config` (TOML, 0600 on Unix). Fields: github_token, virustotal_api_key, metadata_cache_minutes,
   check_interval_minutes, require_sha256sums, install_1024_icons, keep_versions, parallel_checks,
   network_retries, verify_attestations, require_attestations, verify_signed_manifest,
   require_signed_manifest, require_gpg_signature, gpg_keyring, gpg_trusted_fingerprints,
   follow_omarchy_theme, vt (VtConfig), language (default "en").
-- `paths.rs` – `Paths::from_env()`. On Windows: config `%APPDATA%\artcraft-hub`, install root
-  `%LOCALAPPDATA%\ArtCraft`, state/cache under there, Start Menu shortcuts under
-  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ArtCraft`. `ensure()`.
+- `paths.rs` – `Paths::from_env()`. `window_file()` is `state_dir/window.json`. On Windows:
+  config `%APPDATA%\artcraft-hub`, install root `%LOCALAPPDATA%\ArtCraft`, Start Menu shortcuts
+  under `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ArtCraft`; `dirs::state_dir()` is
+  `None`, so state lives under `%LOCALAPPDATA%\artcraft-hub\state\artcraft-hub` and cache under
+  `%LOCALAPPDATA%\artcraft-hub`. `ensure()`.
 - `github.rs` – release discovery. `latest()`, `resolve()`, `resolve_conditional()`, `resolve_tag()`,
   `plan_from_release()`, `select_asset()` (Windows: portable zip / msi; Unix: tar.gz).
 - `vt.rs` – VirusTotal client, URL-scan flow, caching.
@@ -68,6 +70,25 @@ Key modules:
 Native GUI. eframe 0.37 + egui 0.37, glow backend, Windows + Linux.
 
 - `main.rs` – `HubApp`. Views: Apps, Settings. Panels: top, bottom, left sidebar, central.
+  - Remembers window geometry in `window.json` (state dir): `Geometry { main, main_maximized,
+    log, selected_app, filter }`; `main` loaded before `NativeOptions` to restore position/size
+    and `main_maximized`; geometry captured each frame from egui's `ViewportInfo` (`outer_rect`,
+    `inner_rect`), persisted with a 600 ms debounce and on `on_exit`.
+  - Log window: `Id::unique("artcraft-log-window")`, `default_pos`/`default_size` from
+    `geometry.log`, rect written back after each `show`; header has Copy/Clear.
+  - Keyboard: F5/Ctrl+R refresh, Ctrl+F search, Ctrl+U updates, Ctrl+L log, Ctrl+, settings,
+    1–4 filters, Esc closes dialogs. Ctrl shortcuts inspect event modifiers (robust when the
+    modifier is released in the same frame).
+  - UI: pill header tabs (`nav_tab`), filter chips with counts (`filter_chip`), status badge,
+    scrollable detail view, download size/published date/pre-release channel, link to the release
+    page, release-notes wrapping, live theme reload (`apply_visuals`) after settings save,
+    window title shows pending updates.
+  - `window.rs` – `Geometry`/`Rect` load+save+sanitize (`window.json`), `WindowState`, plus the
+    Linux/Hyprland helper (`hyprland` module, cfg linux only): waits for the window, floats it
+    (`hl.dsp.window.float` with legacy `togglefloating` fallback), restores rect/maximize via
+    `hyprctl`, then polls `hyprctl clients -j` every 750 ms and reports changes; `snapshot()` on
+    exit. On Windows `hyprland_active()/spawn_monitor()/snapshot()` are no-ops.
+  - Tests: 4 in the hub binary (`format_date`, `format_size`, geometry sanitize/parse).
 - Embedded icons via `include_bytes!`.
 - `--version`/`--help` handled in main().
 
@@ -87,13 +108,20 @@ Native GUI. eframe 0.37 + egui 0.37, glow backend, Windows + Linux.
 - **Icons**: embedded WebP→PNG (256×256, padding-free) via `include_bytes!`.
 - **Cross-platform install**: `install/` module routes by `target_os`.
 - **Windows specifics**: portable-zip assets, PowerShell for extraction/shortcuts, no Omarchy integration.
+- **Window geometry**: stored in `state_dir/window.json` (independent of `config.toml`).
+  Windows restores via winit's initial position/size; Wayland can't expose positions, so on
+  Hyprland the hub floats itself and uses `hyprctl` (Lua dispatchers first, legacy fallbacks)
+  to restore and observe the rect. No forced position on other Wayland compositors.
+- **UI polish** (v0.1.9): header tab pills, sidebar filter counts + empty state, status badge on
+  the app detail, download size/published date/release link, whole detail pane scrolls, Log
+  toolbar (Copy/Clear), theme changes apply live, window title shows update count.
 
 ## Conventions
 
 - All user-facing text in English.
 - Error messages via `thiserror` in `error.rs`, all English.
 - Rust edition 2021, rust-version 1.85. Clippy clean (0 warnings).
-- Tests: 44 in artcraft-core. Run `cargo test --workspace`.
+- Tests: 44 in artcraft-core + 4 in artcraft-hub. Run `cargo test --workspace`.
 
 ## Build & CI
 
@@ -112,12 +140,15 @@ CI (`.github/workflows/build.yml`) builds on `windows-latest` and `ubuntu-latest
 - The `image` crate features are workspace-defined; keep `webp` available for embedded icons.
 - eframe Wayland/X11 features are Linux-only; do not enable them on Windows.
 - No Omarchy bar plugin on Windows.
+- Window geometry: if the window ever opens somewhere unreachable, delete `window.json` in the
+  state dir (next to `state.json`) to fall back to the centered defaults.
 
 ## Recent changes (summary)
 
 Version history: v0.1.0 first build · v0.1.1 GUI subsystem + icon · v0.1.2 install fixes ·
 v0.1.3 LocalAppData + shortcut name · v0.1.4 GPG key handling · v0.1.5 compact settings ·
-v0.1.6 AniCraft · v0.1.7 stable file associations · v0.1.8 recognize RC releases.
+v0.1.6 AniCraft · v0.1.7 stable file associations · v0.1.8 recognize RC releases ·
+v0.1.9 remembered window geometry + UI polish.
 
 - Initial Windows port from artcraft-hub: platform guards, Windows paths, asset selection,
   PowerShell-based install backend, CI workflow.
@@ -126,3 +157,6 @@ v0.1.6 AniCraft · v0.1.7 stable file associations · v0.1.8 recognize RC releas
 - Added AniCraft (2D vector animation) to the supported app suite (16 apps total).
 - Releases are source-only (GitHub's auto-generated source archives); build with
   `cargo build --workspace --release`.
+- v0.1.9: remembered main + Log window geometry (`window.rs`, `window.json`), filter counts,
+  status badge, richer app details, scrollable detail pane, Log Copy/Clear, live theme reload,
+  extra shortcuts (Ctrl+L, Ctrl+,), release/date/size formatting, 4 hub tests.

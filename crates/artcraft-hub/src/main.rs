@@ -8,11 +8,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, RichText, Sense,
+    Stroke, Vec2,
 };
 
 use artcraft_core::catalog::{self};
@@ -25,6 +27,9 @@ use artcraft_core::vt::{self, VtCache};
 use artcraft_core::theme::Theme;
 use std::sync::OnceLock;
 
+mod window;
+
+#[derive(Clone, Copy)]
 struct Palette {
     bg: Color32,
     panel: Color32,
@@ -60,14 +65,18 @@ impl Palette {
     }
 }
 
-static PALETTE: OnceLock<Palette> = OnceLock::new();
+static PALETTE: OnceLock<RwLock<Palette>> = OnceLock::new();
 
-fn palette() -> &'static Palette {
-    PALETTE.get_or_init(|| Palette::from_theme(&Theme::default()))
+fn palette_lock() -> &'static RwLock<Palette> {
+    PALETTE.get_or_init(|| RwLock::new(Palette::from_theme(&Theme::default())))
+}
+
+fn palette() -> Palette {
+    *palette_lock().read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn set_palette(theme: &Theme) {
-    let _ = PALETTE.set(Palette::from_theme(theme));
+    *palette_lock().write().unwrap_or_else(|e| e.into_inner()) = Palette::from_theme(theme);
 }
 
 fn bg() -> Color32 { palette().bg }
@@ -81,6 +90,47 @@ fn accent() -> Color32 { palette().accent }
 fn ok() -> Color32 { palette().ok }
 fn warn() -> Color32 { palette().warn }
 fn bad() -> Color32 { palette().bad }
+
+/// Applies the current palette to egui's visuals and text styles. Called on
+/// startup and again when the settings are saved so theme changes apply live.
+fn apply_visuals(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = bg();
+    visuals.window_fill = card();
+    visuals.extreme_bg_color = Color32::from_rgb(10, 13, 19);
+    visuals.faint_bg_color = card();
+    visuals.override_text_color = Some(text());
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 37, 50);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 37, 50);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 49, 65);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 49, 65);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(48, 58, 76);
+    visuals.selection.bg_fill = accent().linear_multiply(0.35);
+    visuals.selection.stroke = Stroke::new(1.0, accent());
+    ctx.set_visuals(visuals);
+
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            FontId::new(22.0, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            FontId::new(14.0, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            FontId::new(14.0, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            FontId::new(11.5, egui::FontFamily::Proportional),
+        );
+    });
+}
 
 fn main() -> eframe::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -103,18 +153,31 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let paths = Paths::from_env();
+    let geometry = window::Geometry::load(&paths);
+    let main_rect = geometry.main_rect();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ArtCraft Hub")
+        .with_inner_size(main_rect.size())
+        .with_min_inner_size([window::MIN_WIDTH, window::MIN_HEIGHT])
+        .with_app_id("artcraft-hub");
+    if geometry.main.is_some() {
+        viewport = viewport.with_position(main_rect.position());
+    }
+    // Hyprland restores the maximized state itself after floating the window.
+    if geometry.main_maximized && !window::hyprland_active() {
+        viewport = viewport.with_maximized(true);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ArtCraft Hub")
-            .with_inner_size([1120.0, 780.0])
-            .with_min_inner_size([900.0, 620.0])
-            .with_app_id("artcraft-hub"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "artcraft-hub",
         options,
-        Box::new(|cc| Ok(Box::new(HubApp::new(cc)))), 
+        Box::new(move |cc| Ok(Box::new(HubApp::new(cc, paths, geometry)))),
     )
 }
 
@@ -141,6 +204,28 @@ impl Filter {
             Filter::Installed => "Installed",
             Filter::NotInstalled => "Not installed",
         }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Filter::All => "all",
+            Filter::Updates => "updates",
+            Filter::Installed => "installed",
+            Filter::NotInstalled => "not_installed",
+        }
+    }
+
+    fn from_key(key: Option<&str>) -> Self {
+        match key {
+            Some("updates") => Filter::Updates,
+            Some("installed") => Filter::Installed,
+            Some("not_installed") => Filter::NotInstalled,
+            _ => Filter::All,
+        }
+    }
+
+    fn count(self, statuses: &[AppStatus]) -> usize {
+        statuses.iter().filter(|s| matches_filter(s, self)).count()
     }
 }
 
@@ -256,11 +341,17 @@ struct HubApp {
     vt_cache: VtCache,
     filter: Filter,
     focus_search: bool,
+    geometry: window::Geometry,
+    saved_geometry: window::Geometry,
+    last_geometry_save: Option<Instant>,
+    hypr_rx: Option<Receiver<window::WindowState>>,
+    hypr_active: bool,
+    scroll_to_top: bool,
+    last_title: String,
 }
 
 impl HubApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let paths = Paths::from_env();
+    fn new(cc: &eframe::CreationContext<'_>, paths: Paths, geometry: window::Geometry) -> Self {
         let _ = paths.ensure();
         let cfg = Config::load(&paths).unwrap_or_default();
         let theme = if cfg.follow_omarchy_theme {
@@ -269,44 +360,10 @@ impl HubApp {
             Theme::default()
         };
         set_palette(&theme);
+        apply_visuals(&cc.egui_ctx);
         let (tx, rx) = channel();
-
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = bg();
-        visuals.window_fill = card();
-        visuals.extreme_bg_color = Color32::from_rgb(10, 13, 19);
-        visuals.faint_bg_color = card();
-        visuals.override_text_color = Some(text());
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 37, 50);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 37, 50);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 49, 65);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 49, 65);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(48, 58, 76);
-        visuals.selection.bg_fill = accent().linear_multiply(0.35);
-        visuals.selection.stroke = Stroke::new(1.0, accent());
-        cc.egui_ctx.set_visuals(visuals);
-
-        cc.egui_ctx.all_styles_mut(|style| {
-            style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-            style.spacing.button_padding = Vec2::new(12.0, 7.0);
-            style.text_styles.insert(
-                egui::TextStyle::Heading,
-                FontId::new(22.0, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Body,
-                FontId::new(14.0, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Button,
-                FontId::new(14.0, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Small,
-                FontId::new(11.5, egui::FontFamily::Proportional),
-            );
-        });
+        let hypr_rx = window::spawn_monitor(&geometry, &cc.egui_ctx);
+        let filter = Filter::from_key(geometry.filter.as_deref());
 
         Self {
             settings: SettingsDraft::from_config(&cfg),
@@ -314,7 +371,7 @@ impl HubApp {
             paths,
             cfg,
             statuses: Vec::new(),
-            selected: None,
+            selected: geometry.selected_app.clone(),
             view: View::Apps,
             busy: None,
             tx,
@@ -329,8 +386,87 @@ impl HubApp {
             toast: None,
             confirm_uninstall: None,
             show_log: false,
-            filter: Filter::default(),
+            filter,
             focus_search: false,
+            saved_geometry: geometry.clone(),
+            geometry,
+            last_geometry_save: None,
+            hypr_active: hypr_rx.is_some(),
+            hypr_rx,
+            scroll_to_top: false,
+            last_title: String::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Remembered window geometry
+    // -----------------------------------------------------------------------
+
+    fn apply_window_state(&mut self, state: window::WindowState) {
+        if let Some(rect) = state.rect {
+            if rect.width >= window::MIN_WIDTH && rect.height >= window::MIN_HEIGHT {
+                self.geometry.main = Some(rect);
+            }
+        }
+        self.geometry.main_maximized = state.maximized;
+    }
+
+    /// Reads the native window rectangle (Windows / X11) or falls back to the
+    /// content size on Wayland compositors without a position helper.
+    fn capture_geometry(&mut self, ctx: &egui::Context) {
+        let (outer, inner, maximized, minimized, fullscreen, viewport) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.outer_rect,
+                vp.inner_rect,
+                vp.maximized,
+                vp.minimized,
+                vp.fullscreen,
+                i.viewport_rect(),
+            )
+        });
+        let size = inner.map(|r| r.size()).unwrap_or_else(|| viewport.size());
+        let maximized = maximized == Some(true);
+        let minimized = minimized == Some(true);
+        let fullscreen = fullscreen == Some(true);
+
+        if let Some(outer) = outer {
+            if !maximized && !minimized && !fullscreen && size.x > 0.0 && size.y > 0.0 {
+                let rect = window::Rect::new(outer.min.x, outer.min.y, size.x, size.y);
+                if Some(rect) != self.geometry.main {
+                    self.geometry.main = Some(rect);
+                }
+            }
+            self.geometry.main_maximized = maximized;
+        } else if size.x >= window::MIN_WIDTH && size.y >= window::MIN_HEIGHT {
+            // Wayland without Hyprland: only the size is known to the client.
+            let (x, y) = self
+                .geometry
+                .main
+                .map(|r| (r.x, r.y))
+                .unwrap_or((0.0, 0.0));
+            let rect = window::Rect::new(x, y, size.x, size.y);
+            if Some(rect) != self.geometry.main {
+                self.geometry.main = Some(rect);
+            }
+        }
+    }
+
+    fn persist_geometry(&mut self, ctx: &egui::Context) {
+        if self.geometry == self.saved_geometry {
+            return;
+        }
+        let due = self
+            .last_geometry_save
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(600));
+        if due {
+            self.geometry.save(&self.paths);
+            self.saved_geometry = self.geometry.clone();
+            self.last_geometry_save = Some(Instant::now());
+        } else {
+            // Make sure the final position of a drag is written once the user
+            // stops moving the window.
+            ctx.request_repaint_after(Duration::from_millis(450));
         }
     }
 
@@ -549,8 +685,15 @@ impl HubApp {
                     self.vt_cache = VtCache::load(&self.paths);
                     let errors = statuses.iter().filter(|s| s.error.is_some()).count();
                     self.statuses = statuses;
-                    if self.selected.is_none() {
+                    let selection_exists = self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|id| self.statuses.iter().any(|s| &s.id == id));
+                    if !selection_exists {
                         self.selected = self.statuses.first().map(|s| s.id.clone());
+                    }
+                    if self.geometry.selected_app != self.selected {
+                        self.geometry.selected_app = self.selected.clone();
                     }
                     for status in &self.statuses {
                         if status.update_available {
@@ -636,16 +779,10 @@ impl HubApp {
                             .color(accent()),
                     );
                     ui.add_space(24.0);
-                    if ui
-                        .selectable_label(self.view == View::Apps, "Apps")
-                        .clicked()
-                    {
+                    if nav_tab(ui, "Apps", self.view == View::Apps) {
                         self.view = View::Apps;
                     }
-                    if ui
-                        .selectable_label(self.view == View::Settings, "Settings")
-                        .clicked()
-                    {
+                    if nav_tab(ui, "Settings", self.view == View::Settings) {
                         self.view = View::Settings;
                     }
 
@@ -663,13 +800,14 @@ impl HubApp {
                                 && ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(format!("{updates} Update(s)"))
+                                            RichText::new(updates_label(updates))
                                                 .color(Color32::BLACK)
                                                 .strong(),
                                         )
                                         .fill(accent())
                                         .corner_radius(CornerRadius::same(8)),
                                     )
+                                    .on_hover_text("Review and install available updates (Ctrl+U)")
                                     .clicked()
                             {
                                 self.show_updates = true;
@@ -694,7 +832,11 @@ impl HubApp {
                             {
                                 self.spawn_install_all(&ctx);
                             }
-                            if ui.button("Refresh").clicked() {
+                            if ui
+                                .button("Refresh")
+                                .on_hover_text("Check all apps for updates (F5)")
+                                .clicked()
+                            {
                                 self.spawn_check(&ctx, true);
                             }
                         }
@@ -785,25 +927,35 @@ impl HubApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for filter in [Filter::All, Filter::Updates, Filter::Installed, Filter::NotInstalled] {
-                        if ui
-                            .selectable_label(self.filter == filter, filter.label())
-                            .clicked()
-                        {
+                        let label = format!("{} {}", filter.label(), filter.count(&self.statuses));
+                        if filter_chip(ui, &label, self.filter == filter) {
                             self.filter = filter;
+                            self.geometry.filter = Some(filter.key().to_string());
                         }
                     }
                 });
                 ui.add_space(4.0);
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .id_source("search")
-                        .hint_text("Search apps …")
-                        .desired_width(f32::INFINITY),
-                );
-                if self.focus_search {
-                    response.request_focus();
-                    self.focus_search = false;
-                }
+                ui.horizontal(|ui| {
+                    let available = ui.available_width();
+                    let width = if self.search.is_empty() {
+                        available
+                    } else {
+                        (available - 58.0).max(80.0)
+                    };
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .id_source("search")
+                            .hint_text("Search apps …")
+                            .desired_width(width),
+                    );
+                    if self.focus_search {
+                        response.request_focus();
+                        self.focus_search = false;
+                    }
+                    if !self.search.is_empty() && ui.small_button("Clear").clicked() {
+                        self.search.clear();
+                    }
+                });
                 ui.add_space(4.0);
 
                 let search = self.search.trim().to_lowercase();
@@ -811,6 +963,7 @@ impl HubApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let mut shown = 0usize;
                         for status in &self.statuses {
                             if !matches_filter(status, self.filter) {
                                 continue;
@@ -821,6 +974,7 @@ impl HubApp {
                             {
                                 continue;
                             }
+                            shown += 1;
                             let selected = self.selected.as_deref() == Some(&status.id);
                             let frame = egui::Frame::new()
                                 .fill(if selected { card_hover() } else { card() })
@@ -867,8 +1021,25 @@ impl HubApp {
                             }
                             ui.add_space(6.0);
                         }
+                        if shown == 0 {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                let message = if self.statuses.is_empty() {
+                                    "Checking releases …"
+                                } else if !search.is_empty() {
+                                    "No apps match your search."
+                                } else {
+                                    "No apps in this filter."
+                                };
+                                ui.label(RichText::new(message).small().color(muted()));
+                            });
+                        }
                     });
                 if let Some(id) = clicked {
+                    if self.selected.as_deref() != Some(&id) {
+                        self.scroll_to_top = true;
+                    }
+                    self.geometry.selected_app = Some(id.clone());
                     self.selected = Some(id);
                     self.view = View::Apps;
                 }
@@ -946,106 +1117,122 @@ impl HubApp {
                     self.settings_view(ui);
                     return;
                 }
-                if self.cfg.vt_key().is_none() {
+                let reset_scroll = std::mem::take(&mut self.scroll_to_top);
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("detail-scroll")
+                    .auto_shrink([false, false]);
+                if reset_scroll {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
+                    if self.cfg.vt_key().is_none() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(58, 30, 34))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(14, 12))
+                            .stroke(Stroke::new(1.0, bad().linear_multiply(0.6)))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("⚠").color(bad()).strong());
+                                    ui.label(
+                                        RichText::new(
+                                            "No VirusTotal API key configured. Installs are locked until a key is set.",
+                                        )
+                                        .color(text()),
+                                    );
+                                    if ui.button("Set up now").clicked() {
+                                        self.view = View::Settings;
+                                    }
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
+
+                    let Some(status) = self
+                        .statuses
+                        .iter()
+                        .find(|s| Some(&s.id) == self.selected.as_ref())
+                        .cloned()
+                    else {
+                        ui.centered_and_justified(|ui| {
+                            if self.busy.is_some() {
+                                ui.add(egui::Spinner::new().size(28.0).color(accent()));
+                            } else {
+                                ui.label(RichText::new("No app selected.").color(muted()));
+                            }
+                        });
+                        return;
+                    };
+
+                    let app = catalog::by_id(&status.id);
+                    ui.horizontal(|ui| {
+                        self.icon(ui, &status, 92.0);
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&status.name)
+                                        .size(30.0)
+                                        .strong()
+                                        .color(text()),
+                                );
+                                let (label, color) = status_pill(&status);
+                                status_badge(ui, label, color);
+                            });
+                            ui.label(
+                                RichText::new(&status.tagline)
+                                    .size(15.0)
+                                    .color(muted()),
+                            );
+                            if let Some(app) = app {
+                                ui.hyperlink_to(
+                                    RichText::new("getartcraft.com").small().color(accent()),
+                                    app.website(),
+                                );
+                            }
+                        });
+                    });
+
+                    ui.add_space(14.0);
+                    self.action_row(ui, &status, &ctx);
+                    ui.add_space(14.0);
+
+                    self.info_card(ui, &status);
+                    ui.add_space(12.0);
+                    self.security_card(ui, &status);
+                    ui.add_space(12.0);
+
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(58, 30, 34))
+                        .fill(card())
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(14, 12))
-                        .stroke(Stroke::new(1.0, bad().linear_multiply(0.6)))
+                        .stroke(Stroke::new(1.0, border()))
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("⚠").color(bad()).strong());
-                                ui.label(
-                                    RichText::new(
-                                        "No VirusTotal API key configured. Installs are locked until a key is set.",
-                                    )
-                                    .color(text()),
-                                );
-                                if ui.button("Set up now").clicked() {
-                                    self.view = View::Settings;
-                                }
-                            });
+                            ui.label(RichText::new("Release notes").strong().color(text()));
+                            ui.add_space(4.0);
+                            let notes = status
+                                .plan
+                                .as_ref()
+                                .map(|p| p.notes.trim())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or("No release notes available.");
+                            egui::ScrollArea::vertical()
+                                .id_salt("notes")
+                                .max_height(220.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(truncate(notes, 6000))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(muted()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                         });
-                    ui.add_space(10.0);
-                }
-
-                let Some(status) = self
-                    .statuses
-                    .iter()
-                    .find(|s| Some(&s.id) == self.selected.as_ref())
-                    .cloned()
-                else {
-                    ui.centered_and_justified(|ui| {
-                        if self.busy.is_some() {
-                            ui.add(egui::Spinner::new().size(28.0).color(accent()));
-                        } else {
-                            ui.label(RichText::new("No app selected.").color(muted()));
-                        }
-                    });
-                    return;
-                };
-
-                let app = catalog::by_id(&status.id);
-                ui.horizontal(|ui| {
-                    self.icon(ui, &status, 92.0);
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&status.name)
-                                .size(30.0)
-                                .strong()
-                                .color(text()),
-                        );
-                        ui.label(
-                            RichText::new(&status.tagline)
-                                .size(15.0)
-                                .color(muted()),
-                        );
-                        if let Some(app) = app {
-                            ui.hyperlink_to(
-                                RichText::new("getartcraft.com").small().color(accent()),
-                                app.website(),
-                            );
-                        }
-                    });
                 });
-
-                ui.add_space(14.0);
-                self.action_row(ui, &status, &ctx);
-                ui.add_space(14.0);
-
-                self.info_card(ui, &status);
-                ui.add_space(12.0);
-                self.security_card(ui, &status);
-                ui.add_space(12.0);
-
-                egui::Frame::new()
-                    .fill(card())
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(14, 12))
-                    .stroke(Stroke::new(1.0, border()))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Release notes").strong().color(text()));
-                        ui.add_space(4.0);
-                        let notes = status
-                            .plan
-                            .as_ref()
-                            .map(|p| p.notes.trim())
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or("No release notes available.");
-                        egui::ScrollArea::vertical()
-                            .id_salt("notes")
-                            .max_height(200.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(truncate(notes, 6000))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(muted()),
-                                );
-                            });
-                    });
             });
     }
 
@@ -1225,6 +1412,7 @@ impl HubApp {
     }
 
     fn info_card(&self, ui: &mut egui::Ui, status: &AppStatus) {
+        let plan = status.plan.as_ref();
         egui::Frame::new()
             .fill(card())
             .corner_radius(CornerRadius::same(10))
@@ -1242,12 +1430,29 @@ impl HubApp {
                             status.latest_version.as_deref().unwrap_or("–"),
                             if status.update_available { warn() } else { text() },
                         );
-                        row(
-                            ui,
-                            "Release",
-                            status.latest_tag.as_deref().unwrap_or("–"),
-                            muted(),
-                        );
+                        ui.label(RichText::new("Release").color(muted()));
+                        match (status.latest_tag.as_deref(), plan.map(|p| p.release_url.as_str())) {
+                            (Some(tag), Some(url)) => {
+                                ui.hyperlink_to(RichText::new(tag).color(muted()), url)
+                                    .on_hover_text("Open this release on GitHub");
+                            }
+                            (Some(tag), None) => {
+                                ui.label(RichText::new(tag).color(muted()));
+                            }
+                            (None, _) => {
+                                ui.label(RichText::new("–").color(muted()));
+                            }
+                        }
+                        ui.end_row();
+                        if let Some(size) = plan.map(|p| p.asset_size).filter(|size| *size > 0) {
+                            row(ui, "Download", &format_size(size), text());
+                        }
+                        if let Some(published) = plan.and_then(|p| p.published_at) {
+                            row(ui, "Published", &format_date(published), muted());
+                        }
+                        if plan.is_some_and(|p| p.prerelease) {
+                            row(ui, "Channel", "Pre-release", warn());
+                        }
                         if status.pinned {
                             row(
                                 ui,
@@ -1372,6 +1577,7 @@ impl HubApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.columns(2, |cols| {
+                    // Left column: VirusTotal + GitHub
                     cols[0].vertical(|ui| {
                         egui::Frame::new()
                             .fill(card())
@@ -1380,11 +1586,24 @@ impl HubApp {
                             .stroke(Stroke::new(1.0, border()))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("VirusTotal").strong().color(text()));
-                                ui.label(RichText::new("Public API: 4 requests per minute, 500 per day.").small().color(muted()));
+                                ui.label(
+                                    RichText::new(
+                                        "Public API: 4 requests per minute, 500 per day.",
+                                    )
+                                    .small()
+                                    .color(muted()),
+                                );
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::TextEdit::singleline(&mut self.settings.vt_key).password(true).hint_text("VirusTotal API key").desired_width(260.0));
-                                    if ui.button("Create key").clicked() { open_url("https://www.virustotal.com/gui/my-apikey"); }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.settings.vt_key)
+                                            .password(true)
+                                            .hint_text("VirusTotal API key")
+                                            .desired_width(260.0),
+                                    );
+                                    if ui.button("Create key").clicked() {
+                                        open_url("https://www.virustotal.com/gui/my-apikey");
+                                    }
                                 });
                             });
                         ui.add_space(8.0);
@@ -1395,11 +1614,24 @@ impl HubApp {
                             .stroke(Stroke::new(1.0, border()))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("GitHub").strong().color(text()));
-                                ui.label(RichText::new("Optional. Raises the API limit from 60 to 5,000 req/h.").small().color(muted()));
+                                ui.label(
+                                    RichText::new(
+                                        "Optional. Raises the API limit from 60 to 5,000 req/h.",
+                                    )
+                                    .small()
+                                    .color(muted()),
+                                );
                                 ui.add_space(4.0);
-                                ui.add(egui::TextEdit::singleline(&mut self.settings.github_token).password(true).hint_text("GitHub token (optional)").desired_width(300.0));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.settings.github_token)
+                                        .password(true)
+                                        .hint_text("GitHub token (optional)")
+                                        .desired_width(300.0),
+                                );
                             });
                     });
+
+                    // Right column: Behaviour + Advanced
                     cols[1].vertical(|ui| {
                         egui::Frame::new()
                             .fill(card())
@@ -1411,10 +1643,22 @@ impl HubApp {
                                 ui.checkbox(&mut self.settings.require_sums, "Require SHA256SUMS.txt");
                                 ui.checkbox(&mut self.settings.install_1024, "Install 1024 px icon");
                                 ui.checkbox(&mut self.settings.follow_omarchy_theme, "Follow theme");
-                                ui.horizontal(|ui| { ui.label("Check interval:"); ui.add(egui::DragValue::new(&mut self.settings.check_interval).range(5..=1440).suffix(" min")); });
-                                ui.horizontal(|ui| { ui.label("Versions kept:"); ui.add(egui::DragValue::new(&mut self.settings.keep_versions).range(1..=10)); });
-                                ui.horizontal(|ui| { ui.label("Parallel checks:"); ui.add(egui::DragValue::new(&mut self.settings.parallel_checks).range(1..=8)); });
-                                ui.horizontal(|ui| { ui.label("Network attempts:"); ui.add(egui::DragValue::new(&mut self.settings.network_retries).range(1..=6)); });
+                                ui.horizontal(|ui| {
+                                    ui.label("Check interval:");
+                                    ui.add(egui::DragValue::new(&mut self.settings.check_interval).range(5..=1440).suffix(" min"));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Versions kept:");
+                                    ui.add(egui::DragValue::new(&mut self.settings.keep_versions).range(1..=10));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Parallel checks:");
+                                    ui.add(egui::DragValue::new(&mut self.settings.parallel_checks).range(1..=8));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Network attempts:");
+                                    ui.add(egui::DragValue::new(&mut self.settings.network_retries).range(1..=6));
+                                });
                             });
                         ui.add_space(8.0);
                         egui::Frame::new()
@@ -1439,10 +1683,30 @@ impl HubApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Save").strong().color(Color32::BLACK)).fill(accent()).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(130.0, 34.0))).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Save").strong().color(Color32::BLACK))
+                                .fill(accent())
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(130.0, 34.0)),
+                        )
+                        .clicked()
+                    {
                         self.settings.apply(&mut self.cfg);
                         match self.cfg.save(&self.paths) {
-                            Ok(()) => { self.toast("Settings saved.", true); self.spawn_check(ui.ctx(), false); }
+                            Ok(()) => {
+                                // Apply theme changes immediately, without a restart.
+                                let theme = if self.cfg.follow_omarchy_theme {
+                                    Theme::load(&self.paths)
+                                } else {
+                                    Theme::default()
+                                };
+                                set_palette(&theme);
+                                apply_visuals(ui.ctx());
+                                ui.ctx().request_repaint();
+                                self.toast("Settings saved.", true);
+                                self.spawn_check(ui.ctx(), false);
+                            }
                             Err(error) => self.toast(format!("Saving failed: {error}"), false),
                         }
                     }
@@ -1486,10 +1750,11 @@ impl HubApp {
             )
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "{} app(s) can be updated.",
-                        updates.len()
-                    ))
+                    RichText::new(if updates.len() == 1 {
+                        "1 app can be updated.".to_string()
+                    } else {
+                        format!("{} apps can be updated.", updates.len())
+                    })
                     .color(text()),
                 );
                 ui.label(
@@ -1635,11 +1900,28 @@ impl HubApp {
         if !self.show_log {
             return;
         }
+        let screen = ctx.input(|i| i.viewport_rect());
+        let rect = self.geometry.log.unwrap_or_else(|| {
+            let width = window::LOG_DEFAULT_WIDTH
+                .min((screen.width() - 40.0).max(window::LOG_MIN_WIDTH));
+            let height = window::LOG_DEFAULT_HEIGHT
+                .min((screen.height() - 40.0).max(window::LOG_MIN_HEIGHT));
+            window::Rect::new(
+                (screen.width() - width - 24.0).max(12.0),
+                (screen.height() - height - 24.0).max(12.0),
+                width,
+                height,
+            )
+        });
         let mut open = true;
-        egui::Window::new("Log")
+        let response = egui::Window::new("Log")
+            .id(egui::Id::unique("artcraft-log-window"))
             .open(&mut open)
-            .default_width(640.0)
-            .default_height(360.0)
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(rect.position())
+            .default_size(rect.size())
+            .min_size([window::LOG_MIN_WIDTH, window::LOG_MIN_HEIGHT])
             .frame(
                 egui::Frame::new()
                     .fill(panel())
@@ -1648,20 +1930,74 @@ impl HubApp {
                     .stroke(Stroke::new(1.0, border())),
             )
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let count = self.log.len();
+                    ui.label(
+                        RichText::new(if count == 1 {
+                            "1 line".to_string()
+                        } else {
+                            format!("{count} lines")
+                        })
+                        .small()
+                        .color(muted()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.log.is_empty(),
+                                egui::Button::new(RichText::new("Clear").small().color(text())),
+                            )
+                            .clicked()
+                        {
+                            self.log.clear();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.log.is_empty(),
+                                egui::Button::new(RichText::new("Copy").small().color(text())),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.log.join("\n"));
+                            self.toast("Log copied to the clipboard.", true);
+                        }
+                    });
+                });
+                ui.separator();
                 egui::ScrollArea::vertical()
+                    .id_salt("log-scroll")
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for line in &self.log {
+                        if self.log.is_empty() {
                             ui.label(
-                                RichText::new(line)
-                                    .monospace()
-                                    .size(12.0)
+                                RichText::new("No log messages yet.")
+                                    .small()
                                     .color(muted()),
+                            );
+                        }
+                        for line in &self.log {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(line)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(muted()),
+                                )
+                                .wrap(),
                             );
                         }
                     });
             });
+        if let Some(response) = response {
+            let r = response.response.rect;
+            if r.width() >= window::LOG_MIN_WIDTH && r.height() >= window::LOG_MIN_HEIGHT {
+                let rect = window::Rect::new(r.min.x, r.min.y, r.width(), r.height());
+                if self.geometry.log != Some(rect) {
+                    self.geometry.log = Some(rect);
+                }
+            }
+        }
         self.show_log = open;
     }
 
@@ -1704,6 +2040,18 @@ impl eframe::App for HubApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
+
+        // Geometry reported by the Hyprland helper (Wayland has no native
+        // window position, so the helper observes it via hyprctl).
+        let hypr_states: Vec<window::WindowState> = self
+            .hypr_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for state in hypr_states {
+            self.apply_window_state(state);
+        }
+
         if !self.icons_started {
             self.icons_started = true;
             self.spawn_check(&ctx, false);
@@ -1713,20 +2061,37 @@ impl eframe::App for HubApp {
         let wants_keyboard = ctx.egui_wants_keyboard_input();
         let mut refresh = false;
         let mut toggle_updates = false;
+        let mut toggle_log = false;
+        let mut toggle_settings = false;
         let mut focus_search = false;
         let mut close_windows = false;
         let mut filter_set: Option<Filter> = None;
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::F5)
-                || (i.modifiers.ctrl && i.key_pressed(egui::Key::R))
-            {
+            let ctrl = |key: egui::Key| {
+                i.events.iter().any(|event| match event {
+                    egui::Event::Key {
+                        key: pressed_key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => *pressed_key == key && modifiers.ctrl,
+                    _ => false,
+                })
+            };
+            if i.key_pressed(egui::Key::F5) || ctrl(egui::Key::R) {
                 refresh = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
+            if ctrl(egui::Key::F) {
                 focus_search = true;
             }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::U) {
+            if ctrl(egui::Key::U) {
                 toggle_updates = true;
+            }
+            if ctrl(egui::Key::L) {
+                toggle_log = true;
+            }
+            if ctrl(egui::Key::Comma) {
+                toggle_settings = true;
             }
             if i.key_pressed(egui::Key::Escape) {
                 close_windows = true;
@@ -1755,6 +2120,16 @@ impl eframe::App for HubApp {
         if toggle_updates {
             self.show_updates = !self.show_updates;
         }
+        if toggle_log {
+            self.show_log = !self.show_log;
+        }
+        if toggle_settings {
+            self.view = if self.view == View::Settings {
+                View::Apps
+            } else {
+                View::Settings
+            };
+        }
         if close_windows {
             self.show_updates = false;
             self.show_log = false;
@@ -1762,6 +2137,23 @@ impl eframe::App for HubApp {
         }
         if let Some(filter) = filter_set {
             self.filter = filter;
+            self.geometry.filter = Some(filter.key().to_string());
+        }
+
+        // Reflect pending updates in the window title.
+        let updates = self
+            .statuses
+            .iter()
+            .filter(|s| s.update_available)
+            .count();
+        let title = match updates {
+            0 => "ArtCraft Hub".to_string(),
+            1 => "ArtCraft Hub – 1 update".to_string(),
+            n => format!("ArtCraft Hub – {n} updates"),
+        };
+        if self.last_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
         }
 
         self.top_bar(ui);
@@ -1773,6 +2165,21 @@ impl eframe::App for HubApp {
         self.uninstall_window(&ctx);
         self.log_window(&ctx);
         self.toast_layer(&ctx);
+
+        if !self.hypr_active {
+            self.capture_geometry(&ctx);
+        }
+        self.persist_geometry(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Take one last reading so a drag right before closing is not lost.
+        if self.hypr_active {
+            if let Some(state) = window::snapshot() {
+                self.apply_window_state(state);
+            }
+        }
+        self.geometry.save(&self.paths);
     }
 }
 
@@ -1784,6 +2191,128 @@ fn row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     ui.label(RichText::new(label).color(muted()));
     ui.label(RichText::new(value).color(color));
     ui.end_row();
+}
+
+/// Pill-style header tab. Returns true when clicked.
+fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(88.0, 32.0), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, CornerRadius::same(8), accent());
+    } else if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(8), card_hover());
+    }
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let color = if active {
+        Color32::BLACK
+    } else if response.hovered() {
+        text()
+    } else {
+        muted()
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        color,
+    );
+    response.clicked()
+}
+
+/// Compact sidebar filter chip with a count. Returns true when clicked.
+fn filter_chip(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::WHITE);
+    let size = Vec2::new(measure.size().x + 18.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let painter = ui.painter();
+    let (fill, text_color, stroke) = if active {
+        (accent(), Color32::BLACK, Stroke::NONE)
+    } else if response.hovered() {
+        (card_hover(), text(), Stroke::new(1.0, border()))
+    } else {
+        (card(), text(), Stroke::new(1.0, border()))
+    };
+    painter.rect_filled(rect, CornerRadius::same(13), fill);
+    if stroke != Stroke::NONE {
+        painter.rect_stroke(rect, CornerRadius::same(13), stroke, egui::StrokeKind::Inside);
+    }
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), text_color);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    response.clicked()
+}
+
+fn updates_label(count: usize) -> String {
+    if count == 1 {
+        "1 update".to_string()
+    } else {
+        format!("{count} updates")
+    }
+}
+
+/// Short status label shown next to the selected app's name.
+fn status_pill(status: &AppStatus) -> (&'static str, Color32) {
+    if status.pinned {
+        ("Pinned", accent())
+    } else if status.skipped {
+        ("Skipped", muted())
+    } else if status.update_available {
+        ("Update available", warn())
+    } else if status.installed_version.is_some() {
+        ("Installed", ok())
+    } else if status.latest_version.is_some() {
+        ("Not installed", muted())
+    } else {
+        ("Unknown", muted())
+    }
+}
+
+fn status_badge(ui: &mut egui::Ui, label: &str, color: Color32) {
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
+    let stroke = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140);
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::symmetric(10, 4))
+        .stroke(Stroke::new(1.0, stroke))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(11.5).strong().color(color));
+        });
+}
+
+fn format_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else {
+        format!("{:.0} KB", bytes / 1024.0)
+    }
+}
+
+/// Formats a Unix timestamp as a UTC date (`YYYY-MM-DD`). The project avoids
+/// a full date/time dependency, so the civil-date conversion is done locally.
+fn format_date(unix: i64) -> String {
+    let (year, month, day) = civil_from_days(unix.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Howard Hinnant's `civil_from_days` algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month as u32, day as u32)
 }
 
 fn check_line(ui: &mut egui::Ui, ok: bool, text: &str) {
@@ -1992,4 +2521,21 @@ fn local_icon(paths: &Paths, id: &str, bundle: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dates_in_utc() {
+        assert_eq!(format_date(0), "1970-01-01");
+        assert_eq!(format_date(1_791_540_000), "2026-10-09");
+    }
+
+    #[test]
+    fn formats_download_sizes() {
+        assert_eq!(format_size(512 * 1024), "512 KB");
+        assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
+    }
 }

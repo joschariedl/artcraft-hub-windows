@@ -130,8 +130,13 @@ version and the latest available version.
 - **Remove** – removes the program and its Start Menu entry.
 - **Refresh** – forces a network query instead of the 30-minute cache.
 - **Settings** – VirusTotal key, GitHub token, check interval, icon options, language.
-
-- **Filters & search** – filter by All/Updates/Installed/Not installed, search box, keyboard shortcuts (F5 refresh, Ctrl+F search, Ctrl+U updates, 1–4 filters, Esc close).
+- **Remembers its place** – the main window and the floating Log window reopen at the exact
+  position and size you left them; the selected app and sidebar filter are restored too.
+- **Log window** – floating log with **Copy** and **Clear** buttons; drag and resize it like the
+  main window and it reopens where you put it.
+- **Filters & search** – filter chips with live counts (All/Updates/Installed/Not installed),
+  search box, and keyboard shortcuts: `F5` or `Ctrl+R` refresh, `Ctrl+F` search, `Ctrl+U` updates,
+  `Ctrl+L` log, `Ctrl+,` settings, `1`–`4` filters, `Esc` close dialogs.
 During a download the GUI shows progress and the current verification stage. Errors are
 explained in plain text (missing key, hash conflict, VirusTotal finding, no release, …).
 
@@ -142,9 +147,10 @@ explained in plain text (missing key, hash conflict, VirusTotal finding, no rele
 | Content | Path |
 | --- | --- |
 | Configuration | `%APPDATA%\artcraft-hub\config.toml` |
-| Status / installed versions | `%LOCALAPPDATA%\ArtCraft\…\state.json` |
-| VirusTotal cache | `%LOCALAPPDATA%\ArtCraft\…\virustotal-cache.json` |
-| Downloads, icons | `%LOCALAPPDATA%\ArtCraft\…\cache\` |
+| Status / installed versions | `%LOCALAPPDATA%\artcraft-hub\state\artcraft-hub\state.json` |
+| Window position/size, last selection | `%LOCALAPPDATA%\artcraft-hub\state\artcraft-hub\window.json` |
+| VirusTotal cache | `%LOCALAPPDATA%\artcraft-hub\state\artcraft-hub\virustotal-cache.json` |
+| Downloads, icons | `%LOCALAPPDATA%\artcraft-hub\` |
 | Installed apps | `%LOCALAPPDATA%\ArtCraft\<id>\<version>\` |
 | Start Menu entries | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ArtCraft\` |
 
@@ -225,7 +231,7 @@ The GUI uses eframe/glow; on systems without suitable GL drivers try running wit
 ```text
 cargo build --workspace              # debug
 cargo build --workspace --release    # release
-cargo test --workspace               # tests (44 in artcraft-core)
+cargo test --workspace               # tests (44 in artcraft-core, 4 in artcraft-hub)
 cargo clippy --workspace --all-targets
 ```
 
@@ -248,6 +254,7 @@ The Windows install backend lives in `crates/artcraft-core/src/install/windows.r
 
 ## Version history
 
+- **v0.1.9** – Remember main and Log window positions/sizes; UI polish (counts, badges, richer app details, scrollable detail view, live theme reload, new shortcuts).
 - **v0.1.8** – Recognize pre-release (RC) versions as latest.
 - **v0.1.7** – Stable per-app junctions so file associations survive upgrades.
 - **v0.1.6** – Add AniCraft (2D vector animation); 16 supported apps.
