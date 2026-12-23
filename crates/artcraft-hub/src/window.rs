@@ -344,13 +344,6 @@ mod hyprland {
         }
     }
 
-    fn float(address: &str) -> bool {
-        dispatch(
-            &format!("hl.dsp.window.float({{ window = 'address:{address}', action = 'on' }})"),
-            &["togglefloating".to_string(), format!("address:{address}")],
-        )
-    }
-
     fn resize_to(address: &str, width: f32, height: f32) -> bool {
         let w = width.round().max(1.0) as i32;
         let h = height.round().max(1.0) as i32;
@@ -381,13 +374,6 @@ mod hyprland {
         )
     }
 
-    fn center(address: &str) -> bool {
-        dispatch(
-            &format!("hl.dsp.window.center({{ window = 'address:{address}' }})"),
-            &["centerwindow".to_string(), format!("address:{address}")],
-        )
-    }
-
     fn maximize(address: &str) -> bool {
         dispatch(
             &format!(
@@ -404,23 +390,24 @@ mod hyprland {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
-    /// Applies the saved geometry to a freshly mapped window. Without saved
-    /// geometry the hub starts floating, at the default size, centered so the
-    /// first placement is immediately sensible and draggable.
+    /// Restores saved geometry only when the compositor has already placed the
+    /// window as floating (a floating workspace, a float window rule, or the
+    /// user floating it). Tiled and scrolling workspaces are left untouched:
+    /// the hub never forces floating, never resizes or moves a window the
+    /// layout owns, and does not force a default size/position on first run.
     fn restore(win: &HyprWindow, saved: Option<Rect>, maximized: bool) {
-        let address = &win.address;
-        if !win.floating && !float(address) {
+        if !win.floating {
             return;
         }
-        pause(140);
-        let rect = saved.unwrap_or(Rect::new(0.0, 0.0, DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        let Some(rect) = saved else {
+            // First run in a floating context: let the compositor decide,
+            // then the observer below records the resulting rectangle.
+            return;
+        };
+        let address = &win.address;
         resize_to(address, rect.width, rect.height);
         pause(120);
-        if saved.is_some() {
-            move_to(address, rect.x, rect.y);
-        } else {
-            center(address);
-        }
+        move_to(address, rect.x, rect.y);
         if maximized {
             pause(140);
             maximize(address);
@@ -453,6 +440,11 @@ mod hyprland {
                     return;
                 };
 
+                // Let window rules and the workspace layout settle, then
+                // read the final floating state before deciding whether to
+                // restore anything.
+                pause(150);
+                let win = current_window().unwrap_or(win);
                 restore(&win, saved, maximized);
                 // Let the compositor settle before observing, so a transient
                 // pre-restore rectangle is never reported as the new position.

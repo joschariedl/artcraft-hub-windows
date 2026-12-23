@@ -131,7 +131,10 @@ version and the latest available version.
 - **Refresh** – forces a network query instead of the 30-minute cache.
 - **Settings** – VirusTotal key, GitHub token, check interval, icon options, language.
 - **Remembers its place** – the main window and the floating Log window reopen at the exact
-  position and size you left them; the selected app and sidebar filter are restored too.
+  position and size you left them; the selected app and sidebar filter are restored too. The saved
+  outer position and inner size are applied once when the window is created (never as a runtime
+  resize), and a short startup guard avoids saving transient sizes during placement, maximize or
+  DPI changes.
 - **Log window** – floating log with **Copy** and **Clear** buttons; drag and resize it like the
   main window and it reopens where you put it.
 - **Responsive layout** – on the app page, Info and Security sit side by side as equal-height boxes

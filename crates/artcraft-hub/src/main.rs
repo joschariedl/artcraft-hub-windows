@@ -349,6 +349,7 @@ struct HubApp {
     scroll_to_top: bool,
     last_title: String,
     detail_row_height: f32,
+    opened_at: Instant,
 }
 
 impl HubApp {
@@ -397,6 +398,7 @@ impl HubApp {
             scroll_to_top: false,
             last_title: String::new(),
             detail_row_height: 0.0,
+            opened_at: Instant::now(),
         }
     }
 
@@ -2231,7 +2233,11 @@ impl eframe::App for HubApp {
         self.log_window(&ctx);
         self.toast_layer(&ctx);
 
-        if !self.hypr_active {
+        // Wait briefly before recording geometry: the OS/compositor may
+        // report transient sizes while initial placement, the maximized state
+        // or DPI scaling settles. Saving those would replay as odd resizing
+        // on the next launch.
+        if !self.hypr_active && self.opened_at.elapsed() >= Duration::from_millis(800) {
             self.capture_geometry(&ctx);
         }
         self.persist_geometry(&ctx);

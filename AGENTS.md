@@ -102,10 +102,16 @@ Native GUI. eframe 0.37 + egui 0.37, glow backend, Windows + Linux.
     Save buttons). Card inner margins are symmetric: `Margin::same(14)` for detail cards and
     `Margin::same(12)` for settings cards.
   - `window.rs` – `Geometry`/`Rect` load+save+sanitize (`window.json`), `WindowState`, plus the
-    Linux/Hyprland helper (`hyprland` module, cfg linux only): waits for the window, floats it
-    (`hl.dsp.window.float` with legacy `togglefloating` fallback), restores rect/maximize via
-    `hyprctl`, then polls `hyprctl clients -j` every 750 ms and reports changes; `snapshot()` on
-    exit. On Windows `hyprland_active()/spawn_monitor()/snapshot()` are no-ops.
+    Linux/Hyprland helper (`hyprland` module, cfg linux only): waits for the window (150 ms for
+    window rules to settle), only restores saved rect/maximize via `hyprctl` when the window is
+    already floating (never forces floating/centering/resizing in tiling or scrolling workspaces;
+    no saved rect means just observe), then polls `hyprctl clients -j` every 750 ms for floating
+    geometry and reports changes; `snapshot()` on exit. On Windows
+    `hyprland_active()/spawn_monitor()/snapshot()` are no-ops.
+  - Startup guard: `opened_at` delays geometry capture for 800 ms so transient startup sizes
+    (placement, DPI scaling, maximize animation) are not saved and replayed on the next launch.
+  - Windows restoration applies the saved outer position, inner size and maximized flag once via
+    `ViewportBuilder` at window creation; there is no runtime resize loop.
   - Tests: 6 in the hub binary (`format_date`, `format_size`, masonry column count/packing, and the
     two `window.rs` geometry sanitize/parse tests).
 - Embedded icons via `include_bytes!`.
@@ -128,9 +134,10 @@ Native GUI. eframe 0.37 + egui 0.37, glow backend, Windows + Linux.
 - **Cross-platform install**: `install/` module routes by `target_os`.
 - **Windows specifics**: portable-zip assets, PowerShell for extraction/shortcuts, no Omarchy integration.
 - **Window geometry**: stored in `state_dir/window.json` (independent of `config.toml`).
-  Windows restores via winit's initial position/size; Wayland can't expose positions, so on
-  Hyprland the hub floats itself and uses `hyprctl` (Lua dispatchers first, legacy fallbacks)
-  to restore and observe the rect. No forced position on other Wayland compositors.
+  Windows restores via winit's initial position/size at creation, with an 800 ms startup capture
+  guard. Wayland can't expose positions; on Hyprland the hub honors the workspace layout
+  (tiling/floating/scrolling) and never forces floating or resizes a tiled window — `hyprctl`
+  restores/observes only a window that is already floating.
 - **UI polish** (v0.1.9): header tab pills, sidebar filter counts + empty state, status badge on
   the app detail, download size/published date/release link, whole detail pane scrolls, Log
   toolbar (Copy/Clear), theme changes apply live, window title shows update count.
@@ -180,4 +187,5 @@ v0.1.9 remembered window geometry + UI polish.
   status badge, richer app details, equal-height Info/Security boxes with full-width release
   notes, symmetric 12 px gaps and symmetric card padding, 1–4 column masonry settings grid, Log
   Copy/Clear, live theme reload, extra shortcuts (Ctrl+L, Ctrl+,), release/date/size formatting,
-  6 hub tests (50 total).
+  6 hub tests (50 total). Geometry capture waits 800 ms after startup; on Hyprland only already
+  floating windows are restored, honoring tiling/scrolling/floating workspaces.
